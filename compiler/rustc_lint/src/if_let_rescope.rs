@@ -7,7 +7,7 @@ use rustc_errors::{Applicability, Diag, Subdiagnostic, SuggestionStyle, msg};
 use rustc_hir::{self as hir, HirIdSet};
 use rustc_lint_defs::{LintId, declare_lint, impl_lint_pass};
 use rustc_macros::{Diagnostic, Subdiagnostic};
-use rustc_middle::ty::adjustment::Adjust;
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::significant_drop_order::{
     extract_component_with_significant_dtor, ty_dtor_span,
 };
@@ -414,11 +414,18 @@ impl<'tcx> FindSignificantDropper<'_, 'tcx> {
     ///
     /// An expression is a promoted temporary if it has an addr taken (i.e. `&expr` or autoref)
     /// or is the scrutinee of the `if let`, *and* the expression is not a place
-    /// expr, and it has a significant drop.
+    /// expr, and it has a significant drop. For a deref of a `Box`, this checks the box itself.
     fn check_promoted_temp_with_drop(
         &self,
         expr: &'tcx hir::Expr<'tcx>,
     ) -> ControlFlow<(Span, SmallVec<[Ty<'tcx>; 4]>)> {
+        // `*boxed` always counts as a place, and there is no autoref on `boxed` to check later.
+        if let hir::ExprKind::Unary(hir::UnOp::Deref, base) = expr.kind
+            && self.cx.typeck_results().expr_ty(base).is_box()
+        {
+            return self.check_promoted_temp_with_drop(base);
+        }
+
         if expr.is_place_expr(|base| {
             self.cx
                 .typeck_results()
@@ -458,9 +465,9 @@ impl<'tcx> Visitor<'tcx> for FindSignificantDropper<'_, 'tcx> {
         // where `fn as_ref(&self) -> Option<...>`.
         for adj in self.cx.typeck_results().expr_adjustments(expr) {
             match adj.kind {
-                // Skip when we hit the first deref expr.
-                Adjust::Deref(_) => break,
-                Adjust::Borrow(_) => {
+                // An overloaded deref borrows the temporary even if the method takes `self` by
+                // value. A builtin deref alone does not, as it may move the value out of a `Box`.
+                Adjust::Borrow(_) | Adjust::Deref(DerefAdjustKind::Overloaded(_)) => {
                     self.check_promoted_temp_with_drop(expr)?;
                 }
                 _ => {}
